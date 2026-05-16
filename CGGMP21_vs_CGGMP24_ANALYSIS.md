@@ -788,70 +788,102 @@ take direct deps.
 
 ## 10. What version to use
 
-Two additional signals from the repo inform this recommendation:
-- `README.md` cites a Kudelski audit; the linked report
-  (`docs/audit_report.pdf`) is hosted on the `m` (cggmp21) branch.
-- `SECURITY.md` states "Only the latest version of the library is
-  supported" — meaning the maintainers (LFDT-Lockness / dfns) treat
-  cggmp24 as the supported line, not cggmp21.
+### 10.1 Signals from the repository itself
 
-### Default recommendation: **cggmp24** for new deployments
+Two facts from the repo frame the recommendation:
 
-Every protocol-level change covered in §1–§7 of this document moves in the
-same direction — closing known attack surface. The two attacks called out
-in `CGGMP21_MIGRATION.md` (raw-signing forgery against presignatures,
-HD-derivation reuse) are patched in cggmp21 v0.6.3, but at the *API*
-level. cggmp24 closes them at the *type system* level:
+- **Kudelski audit covers cggmp21, not cggmp24.** `README.md` links
+  `docs/audit_report.pdf` on the `m` branch. There is no published audit
+  of cggmp24.
+- **Maintainer support follows cggmp24.** `SECURITY.md` states "Only the
+  latest version of the library is supported." For the LFDT-Lockness /
+  dfns maintainers, "latest" is cggmp24. Fixes for newly-disclosed
+  cggmp21 issues are not guaranteed.
 
-- `DataToSign` / `PrehashedDataToSign` makes the bad call literally not
-  compile.
-- HD derivation is forced into presignature generation, so all signers
-  derive consistently by construction.
+These pull in opposite directions: audit favours cggmp21, vendor support
+favours cggmp24.
+
+### 10.2 How seriously to take "alpha"
+
+cggmp24 is at `0.7.0-alpha.4`. This is not cosmetic. `CGGMP21_MIGRATION.md`
+walks through *four* alpha releases (alpha.1 → alpha.2 → alpha.3 →
+alpha.4), each with breaking changes:
+
+- alpha.1: aux schema, namespace rename
+- alpha.2: presignature/signing API (DataToSign split, HD removal)
+- alpha.3: big-integer backend swap
+- alpha.4: `generic-ec` 0.5 / `key-share` 0.7 cascade
+
+Expect at least one more breaking change before `0.7.0` stable; possibly
+more. If your CI can't tolerate that, wait.
+
+Meanwhile, the `m` (cggmp21) branch is in maintenance mode. `git log
+origin/m` shows the recent work is small fixes (sampling range, missing
+check, docs, sqrt wrapper) — no protocol development. So picking cggmp21
+means tracking a slowly-bitrotting branch that the maintainers have moved
+on from.
+
+### 10.3 The security case for cggmp24
+
+Every protocol-level change in §1–§7 closes attack surface. The two
+attacks called out in `CGGMP21_MIGRATION.md` (raw-signing forgery against
+presignatures; HD-derivation reuse) are patched in cggmp21 v0.6.3 *at
+the API level*. cggmp24 closes them at the *type system* level:
+
+- `DataToSign` vs `PrehashedDataToSign` makes the dangerous call literally
+  refuse to compile against `Presignature::issue_partial_signature`.
+- HD derivation is set on `SigningBuilder` *before* presignature
+  generation — all signers derive consistently by construction; there is
+  no presignature object to misuse across paths.
 - Per-partial verification in `combine` plus the `pk·δ = S` check let you
-  detect cheating before publishing a bad signature, not after.
+  catch a cheating signer *before* publishing an invalid signature.
 
-Plus the cleaner security model — decoupled Paillier/Pedersen moduli,
-El-Gamal-bound proofs — strictly reduces what an adversary can attack.
+The structural changes — separate Paillier `N` and Pedersen `hat_N` per
+party, El-Gamal-bound proofs (Πenc-elg, Πelog), strong-Fiat-Shamir
+Schnorr challenge — each independently shrink the adversary's options.
 
-### Reasons you might still pick cggmp21
+### 10.4 When cggmp21 v0.6.3 is the right answer
 
-| Concern | Weight |
+Three concrete cases:
+
+1. **Audit-locked compliance.** Your security review requires a
+   third-party audit covering the exact version you ship, and "alpha" or
+   "unaudited" is a hard blocker. cggmp24's audit doesn't exist yet.
+2. **Existing production deployment, no incident pressure.** You have
+   live signers holding cggmp21 aux blobs. v0.6.3 has the known attacks
+   patched; staying put is not unsafe, just architecturally weaker.
+   Schedule the migration deliberately rather than under deadline.
+3. **Your usage avoids the patched attacks by construction.** If you do
+   *live signing only* (no presigning) *and* don't use HD wallets, the
+   two attacks the type system in cggmp24 prevents simply don't apply to
+   your code. The remaining cggmp24 wins (stronger Fiat-Shamir, two-moduli
+   separation, the `pk·δ = S` check) are real but smaller.
+
+### 10.5 When "wait" is the right answer
+
+Sometimes neither option fits. Defer the choice if:
+
+- You're starting fresh but won't ship for several months — re-evaluate
+  closer to your launch date; cggmp24 may have stabilized by then.
+- Your compliance regime requires both *audited* and *not architecturally
+  obsolete* — you're waiting on a cggmp24 audit publication.
+- The dep-cascade impact on your codebase is large (rug → num-bigint,
+  `generic-ec 0.4 → 0.5`, `key-share 0.6 → 0.7`) and you'd rather migrate
+  once, to a stable release, than ride the alpha train.
+
+What to watch:
+- cggmp24 reaches `0.7.0` (no `-alpha` suffix).
+- A published audit covering cggmp24.
+- New disclosures on either branch via `SECURITY.md`'s reporting channel.
+
+### 10.6 Bottom line
+
+| Situation | Choice |
 |---|---|
-| **Alpha versioning.** cggmp24 is `0.7.0-alpha.4`. API may still wobble before stable. | Medium |
-| **No published audit for cggmp24 yet.** Kudelski's report covers cggmp21 (`m` branch). If your security review process requires a third-party audit on the *exact* version you ship, cggmp21 wins by default. | High in regulated contexts |
-| **Existing deployment.** If you already run cggmp21 in production with no incidents, the migration cost (aux regeneration ceremony + code rewrites) is real, and the patched cggmp21 v0.6.3 is not known-broken. | Situational |
-| **Conservative compatibility.** The big-int backend switch (rug → num-bigint) and `generic-ec` 0.5 cascade can touch surrounding code that isn't part of the threshold-signing logic itself. | Low-medium |
-
-### Concrete decision matrix
-
-**Pick cggmp24 if:**
-- New build, no existing key shares to migrate.
-- You handle high-value or HD-derived signing (the two patched attacks
-  both bite hardest here).
-- You can tolerate one more breaking change between alpha.4 and stable.
-- License sensitivity matters (cggmp24's default backend is MIT/Apache;
-  cggmp21's `rug` is LGPL-3.0+).
-
-**Pick cggmp21 v0.6.3 if:**
-- You need a *currently audited* implementation today and "alpha" is a
-  compliance blocker.
-- You already have signers in production with cggmp21 aux data and can't
-  run an aux-regen ceremony soon.
-- You're sure your code never uses presignatures with raw-hashed data and
-  never reuses HD-derived presignatures (i.e., you're not exposed to the
-  patched attacks regardless of the architectural hardening).
-
-**Migrate from cggmp21 → cggmp24 if:**
-- You're on cggmp21 ≤ v0.6.2 (those have known issues fixed in 0.6.3;
-  you should be upgrading *anyway*, and the cggmp24 migration is the
-  more durable destination).
-- Your roadmap includes identifiable abort, secp384r1, no_std/wasm, or
-  non-LGPL big-int.
-
-### One-line answer
-
-**For new production, cggmp24** — accept the alpha caveat in exchange for
-a stronger protocol and the vendor's stated support; revisit when it
-ships stable + audit. **For an established cggmp21 deployment**, run
-v0.6.3 today and plan the cggmp24 migration on the next scheduled
-aux-regen ceremony rather than rushing it.
+| New deployment, shipping soon | **cggmp24** (accept the alpha caveat) |
+| New deployment, shipping in 3+ months | **wait**; revisit closer to launch |
+| Existing cggmp21 ≤ v0.6.2 in production | upgrade to **cggmp21 v0.6.3** now (security fixes); plan **cggmp24** migration |
+| Existing cggmp21 v0.6.3, no incidents | stay on **cggmp21**; migrate at next scheduled aux-regen window |
+| Hard compliance requirement for audited code | **cggmp21 v0.6.3** until a cggmp24 audit publishes |
+| Live signing only, no presigning, no HD | either works; **cggmp24** still preferred for the smaller wins |
+| Closed-source binary distribution sensitive to LGPL | **cggmp24** (default `num-bigint` backend avoids the `rug`/GMP LGPL transitive) |
