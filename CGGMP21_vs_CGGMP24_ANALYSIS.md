@@ -164,8 +164,9 @@ cggmp21 ships two distinct flows:
 - `AuxInfoGenerationBuilder::new_aux_gen(eid, i, n, primes)` →
   `aux_only::run_aux_gen()` → returns `AuxInfo<L>` alone.
 
-cggmp24 deletes `cggmp24/src/key_refresh/non_threshold.rs` entirely. Only one
-entry point remains:
+cggmp24 has no equivalent of cggmp21's `cggmp21/src/key_refresh/non_threshold.rs`
+— only `aux_only.rs` remains under `cggmp24/src/key_refresh/`. Only one entry
+point remains:
 
 - `AuxInfoBuilder::new_aux_gen(eid, i, n, primes)` →
   `aux_only::run_aux_gen()` → `AuxInfo<L>`.
@@ -450,26 +451,38 @@ were reused across different derivation paths.
 
 cggmp21 used the external crate `paillier-zk = "0.4.3"`. cggmp24 vendors it
 as a workspace member at `paillier-zk/` and uses
-`version = "0.7.0-alpha.4"`. The crate root files (`cggmp{21,24}/src/zk.rs`)
-are now just `pub mod ring_pedersen_parameters;` — the real proof code lives
-in `paillier-zk/src/`.
+`version = "0.7.0-alpha.4"`. The crate root files `cggmp{21,24}/src/zk.rs`
+are unchanged — both contain only `pub mod ring_pedersen_parameters;`. The
+Πprm proof lives inside the cggmp crate itself
+(`cggmp{21,24}/src/zk/ring_pedersen_parameters.rs`) in both versions, not
+in paillier-zk. Everything else is in `paillier-zk/src/`.
 
 ### 5.2 Proof inventory
 
-Modules present in cggmp24's `paillier-zk/src/`:
+Top-level proof modules in cggmp24's `paillier-zk/src/`:
 
-| Module | Paper symbol | Used by cggmp21? | Used by cggmp24? |
+| Module | Paper symbol | Used by cggmp21 signing/aux? | Used by cggmp24 signing/aux? |
 |---|---|---|---|
-| `paillier_encryption_in_range` | Πenc | yes (Round 1b) | only in dependencies (replaced) |
-| `paillier_encryption_in_range_with_el_gamal` | **Πenc-elg** | — | yes (Round 1b ×2) |
-| `group_element_vs_paillier_encryption_in_range` | Πlog* | yes (Rounds 2 & 3) | not in signing path |
-| `dlog_with_el_gamal_commitment` | **Πelog** | — | yes (Rounds 2 & 3) |
+| `paillier_encryption_in_range` | Πenc | yes (signing Round 1b) | not as a proof in signing; its `Aux` type is reused as `π_enc::Aux` in `cggmp24/src/key_share.rs` |
+| `paillier_encryption_in_range_with_el_gamal` | **Πenc-elg** | — (new) | yes (signing Round 1b ×2) |
+| `dlog_with_el_gamal_commitment` | **Πelog** | — (new) | yes (signing Rounds 2 & 3) |
 | `paillier_affine_operation_in_range` | Πaff-g | yes | yes |
 | `paillier_blum_modulus` | Πmod | yes (aux gen) | yes (aux gen) |
 | `no_small_factor` | Πfac | yes (aux gen) | yes (aux gen) |
-| `ring_pedersen_parameters` | Πprm | yes (aux gen) | yes (aux gen, over `hat_N`) |
 
-The two new modules are the core CGGMP24 contribution.
+Two more proof types are referenced by name in this analysis but live
+outside cggmp24's paillier-zk crate:
+
+- **Πlog**
+  (`group_element_vs_paillier_encryption_in_range`) — was present in the
+  external paillier-zk 0.4.3 that cggmp21 depended on, and cggmp21's signing
+  imports it as `pi_log`. It is **not** present in cggmp24's vendored
+  paillier-zk; its role in signing is taken over by Πelog.
+- **Πprm** (`ring_pedersen_parameters`) — lives in
+  `cggmp{21,24}/src/zk/ring_pedersen_parameters.rs` in both versions, not
+  in paillier-zk.
+
+The two new modules (Πenc-elg, Πelog) are the core CGGMP24 contribution.
 
 ### 5.3 What the new proofs prove
 
@@ -552,11 +565,11 @@ there's no shim for it.
 |---|---|---|
 | Top-level crate | `cggmp21`, `cggmp21-keygen` | `cggmp24`, `cggmp24-keygen` |
 | paillier-zk | external 0.4.3 | in-tree workspace member 0.7.0-alpha.4 |
-| Big-integer backend | `rug` (GMP/MPFR, GPL) | `fast_paillier::backend::Integer`, defaults to **`num-bigint`** (MIT/Apache), `backend-rug` opt-in |
+| Big-integer backend | `rug` (GMP/MPFR, GPL) — direct workspace dep | `fast_paillier::backend::Integer`, defaults to **`num-bigint`** (MIT/Apache), `backend-rug` opt-in |
 | `no_std` / wasm | partial | full no_std + wasm CI gate |
-| `fast-paillier` | 0.2.x | 0.3.x |
-| `generic-ec` | 0.4.x | 0.5 |
-| `key-share` | 0.6.x | 0.7 |
+| `fast-paillier` | not a direct workspace dep (transitive via paillier-zk 0.4.3) | direct workspace dep at 0.3.2 |
+| `generic-ec` | 0.4.1 | 0.5 |
+| `key-share` | 0.6 | 0.7 |
 | Supported curves | secp256k1, secp256r1, stark | adds **secp384r1** |
 
 The backend change is the most user-facing: code that previously did
