@@ -143,10 +143,13 @@ separation — cross-version replay is impossible by construction.
 
 ### 2.4 Threshold keygen (VSS / Feldman)
 
-No algorithmic change. `MsgRound2Broad { F: Polynomial<Point<E>> }` and
-`MsgRound2Uni { sigma: Scalar<E> }` are byte-for-byte the same, and the
-Feldman check `F(i+1) == G·σ_i` is unchanged
-(`cggmp{21,24}-keygen/src/threshold.rs`).
+No algorithmic change. `MsgRound2Broad` carries the same wire layout (`rid`,
+`F: Polynomial<Point<E>>`, `sch_commit`, optional `chain_code`, `decommit`)
+— the only diff is the `rid`/`decommit` type rename from `L::Rid` to
+`L::KappaBytes` (still a κ-byte array). `MsgRound2Uni { sigma: Scalar<E> }`
+is identical. The Feldman check at line 334 of both threshold files
+(`d.F.value(Scalar::from(i + 1)) != Point::generator() * s.sigma`) is
+unchanged.
 
 ---
 
@@ -594,22 +597,23 @@ To set expectations on the *scope* of the rework:
 
 ## 9. Migration costs in practice
 
-From `CGGMP21_MIGRATION.md`, the user-visible breakage falls into four
-buckets:
+Synthesizing `CGGMP21_MIGRATION.md` with the actual code diff, the
+user-visible breakage falls into four buckets:
 
-1. **Aux is unreadable**: must regenerate (slow but one-time-ish,
-   computationally heavy).
-2. **Presignature API**: presigning now returns
+1. **Aux is unreadable** (migration doc Step 3): must regenerate (slow but
+   one-time-ish, computationally heavy).
+2. **Presignature return type** (observable from code; not enumerated in the
+   migration doc): presigning now returns
    `(Presignature, PresignaturePublicData)`; `combine` takes the public data
    and the message.
-3. **Signing types**: `DataToSign::from_scalar` is gone; use
-   `DataToSign::digest` or `PrehashedDataToSign` (with an opt-in
-   `insecure-assume-preimage-known` feature for legacy code).
-4. **Big-int backend**: rewrite any `rug::Integer` calls in surrounding code,
-   or enable `backend-rug`.
+3. **Signing types** (migration doc Step 6): `DataToSign::from_scalar` is
+   gone; use `DataToSign::digest`/`from_digest`, or `PrehashedDataToSign`
+   (with an opt-in `insecure-assume-preimage-known` feature for legacy code).
+4. **Big-int backend** (migration doc Step 9): rewrite any `rug::Integer`
+   calls in surrounding code, or enable `backend-rug`.
 
 HD callers also need to move `set_derivation_path` from `Presignature` to
-`SigningBuilder`.
+`SigningBuilder` (migration doc Step 6).
 
 ---
 
