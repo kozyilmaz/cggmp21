@@ -568,7 +568,7 @@ there's no shim for it.
 |---|---|---|
 | Top-level crate | `cggmp21`, `cggmp21-keygen` | `cggmp24`, `cggmp24-keygen` |
 | paillier-zk | external 0.4.3 | in-tree workspace member 0.7.0-alpha.4 |
-| Big-integer backend | `rug` (GMP/MPFR, GPL) — direct workspace dep | `fast_paillier::backend::Integer`, defaults to **`num-bigint`** (MIT/Apache), `backend-rug` opt-in |
+| Big-integer backend | `rug` (GMP/MPFR, LGPL-3.0+) — direct workspace dep | `fast_paillier::backend::Integer`, defaults to **`num-bigint`** (MIT/Apache), `backend-rug` opt-in |
 | `no_std` / wasm | partial | full no_std + wasm CI gate |
 | `fast-paillier` | not a direct workspace dep (transitive via paillier-zk 0.4.3) | direct workspace dep at 0.3.2 |
 | `generic-ec` | 0.4.1 | 0.5 |
@@ -584,67 +584,202 @@ The backend change is the most user-facing: code that previously did
 
 ## 8. What didn't change
 
-To set expectations on the *scope* of the rework:
+cggmp24 is a substantial rework, but several invariants were intentionally
+preserved. Knowing what *stayed* the same helps gauge migration effort and
+explains why the `cggmp21_compat::ExtractCoreShare` shim is even possible.
 
-- The number of communication rounds (3 for keygen, 4 for signing) is identical.
-- Threshold keygen's VSS / Feldman commitments and reconstruction.
-- The keygen commit/decommit/Schnorr-PoK skeleton (only the challenge digest changed).
-- The Πmod, Πfac, Πprm, Πaff-g proofs — same statements, same paper-level mechanics.
-- The shape of the final ECDSA signature `(r, s)` and the public `normalize_s()`.
-- Trusted-dealer and key-share serialization formats for the *core* (not aux) of the share.
+**Protocol structure (wire-level skeleton).**
+- **Round counts**: keygen is still 3 rounds (`MsgRound1` commit →
+  `MsgRound2` decommit → `MsgRound3` Schnorr PoK); signing is still 4 rounds
+  + an optional `MsgReliabilityCheck` echo. No new round trips were added,
+  so total latency on the network is unchanged.
+- **Threshold keygen mechanics**: Feldman VSS over a polynomial `F` of
+  degree `t-1` with shares `σ_{i,j} = F(j)`. The verification check at line
+  334 of both `threshold.rs` files is identical:
+  `F.value(Scalar::from(i + 1)) != Point::generator() * sigma`. Lagrange
+  interpolation, subset selection, and core-share reconstruction are
+  unchanged.
+- **Schnorr PoK skeleton**: commit `A = αG`, reveal `X = xG`, prove with
+  `z = α + c·x`. Only the challenge `c`'s Fiat-Shamir transcript was
+  tightened (§2.1) — the proof shape and verifier check are the same.
+
+**Cryptographic primitives (same paper, same statements).**
+- **Πmod, Πfac, Πprm, Πaff-g**: same statements, same witnesses, same
+  soundness/HVZK arguments as the CGGMP21 paper. The wire encoding moved
+  from `(Commitment, Proof)` tuples to single `NiProof` objects (the
+  underlying Fiat-Shamir transform is the same — just packaged differently
+  by paillier-zk 0.7).
+- **Πaff-g**'s paillier-zk docs explicitly retain the
+  CGGMP21-paper-compatible statement: `D = C·x + Enc(y)` with range proofs
+  on `x` and `y`, and a curve point `X = xG` revealed.
+
+**Public output and verifier compatibility.**
+- **Final ECDSA signature**: `Signature<E> { r, s }` with `normalize_s()`
+  (returns the lexicographically smaller of `s` and `q - s`) is present and
+  byte-compatible in both versions. A signature produced by cggmp24
+  verifies against any standard ECDSA verifier just like one from cggmp21.
+- **`Signature::verify`** API is unchanged in shape.
+
+**Storable data.**
+- **Core key share (`IncompleteKeyShare` / `CoreKeyShare`)**: the public
+  key `X`, the threshold parameters, the per-party `X_i` shares, and the
+  signer's `x_i` secret are all in the same serde layout. cggmp24's
+  `key_share` module re-exports `CoreKeyShare as IncompleteKeyShare` from
+  `cggmp24-keygen` — no schema change. That's what makes the
+  `cggmp21_compat::ExtractCoreShare` deserializer adapter work: it reads
+  the cggmp21 wire format, drops the now-incompatible aux, and surfaces
+  the core unchanged.
+- **Trusted dealer** (`cggmp24/src/trusted_dealer.rs`): same builder-style
+  API — `builder(n).set_threshold(t).set_shared_secret_key(sk).generate_shares(rng)`.
+  Output shape matches `KeyShare<E, L>` so it slots straight into signing.
 
 ---
 
 ## 9. Migration costs in practice
 
-Synthesizing `CGGMP21_MIGRATION.md` with the actual code diff, the
-user-visible breakage falls into four buckets:
+Synthesizing `CGGMP21_MIGRATION.md` (its 13 numbered steps walk through
+four staged alpha releases) with the actual code diff, the user-visible
+breakage groups into four work buckets. They're listed below from
+highest-effort/most-disruptive to lowest.
 
-1. **Aux is unreadable** (migration doc Step 3): must regenerate (slow but
-   one-time-ish, computationally heavy).
-2. **Presignature return type** (observable from code; not enumerated in the
-   migration doc): presigning now returns
-   `(Presignature, PresignaturePublicData)`; `combine` takes the public data
-   and the message.
-3. **Signing types** (migration doc Step 6): `DataToSign::from_scalar` is
-   gone; use `DataToSign::digest`/`from_digest`, or `PrehashedDataToSign`
-   (with an opt-in `insecure-assume-preimage-known` feature for legacy code).
-4. **Big-int backend** (migration doc Step 9): rewrite any `rug::Integer`
-   calls in surrounding code, or enable `backend-rug`.
+### 9.1 Auxiliary data must be regenerated *(migration doc Step 3)*
 
-HD callers also need to move `set_derivation_path` from `Presignature` to
-`SigningBuilder` (migration doc Step 6).
+The on-disk `AuxInfo` schema changed (per-party `N` + separate `hat_N`
+Pedersen modulus; see §6). Old aux blobs **cannot** be deserialized by
+cggmp24. Cost: one full `cggmp24::aux_info_gen` run per party, which is
+computationally expensive (multiple safe-prime generations of
+`RSA_PRIME_BITLEN` bits) but a one-time cost. Existing core key shares
+(`IncompleteKeyShare`) survive intact and can be re-paired with the new
+aux via `cggmp24::key_share::cggmp21_compat::ExtractCoreShare` +
+`DirtyKeyShare::from_parts(...)`.
+
+**Practical impact:** highest — requires an online ceremony with all
+signers participating.
+
+### 9.2 Big-integer backend switched *(migration doc Step 9)*
+
+cggmp21 used `rug` (LGPL-3.0+ via GMP/MPFR) directly. cggmp24 routes all
+big-int work through `paillier_zk::backend::Integer` (re-exported as
+`cggmp24::backend::Integer`), which defaults to `num-bigint` (MIT/Apache).
+The integer API differs from rug — for example,
+`integer.to_digits::<u8>(rug::integer::Order::Msf)` becomes
+`integer.to_bytes_msf()`. cggmp24 documents a *stable* subset of methods:
+`to_bytes_msf`/`from_bytes_msf`/`to_bytes_lsf`/`to_str_radix`/`from_str_radix`
+plus `to_rug`/`from_rug`/`to_num_bigint`/`from_num_bigint` for backend
+interop. Anything beyond that is unstable.
+
+**Practical impact:** medium — touches every call site that constructed
+or serialized an `Integer`. Callers wanting to keep their existing rug
+code intact can enable `backend-rug` and convert at the boundary via
+`Integer::to_rug` / `Integer::from_rug`.
+
+### 9.3 Signing message types tightened *(migration doc Step 6)*
+
+`DataToSign::from_scalar` is gone. Replacement constructors are
+`DataToSign::digest`/`from_digest` (both take a real message or a
+`Digest` handle — proving preimage knowledge by construction) or
+`PrehashedDataToSign::from_scalar` (which is *not* accepted by
+`Presignature::issue_partial_signature`). Live signing (`signing(...).sign(...)`)
+accepts either via `&dyn AnyDataToSign`. The escape hatch
+`PrehashedDataToSign::insecure_assume_preimage_known()` is gated behind
+the `insecure-assume-preimage-known` Cargo feature for legacy migration.
+
+**Practical impact:** medium — every call site that built `DataToSign`
+from a raw scalar must be rewritten. The type system will surface every
+break at compile time.
+
+### 9.4 Presignature API surface *(observable from code; not enumerated in the migration doc)*
+
+`generate_presignature(...)` now returns
+`(Presignature<E>, PresignaturePublicData<E>)` instead of just
+`Presignature<E>`. `PartialSignature::combine` now requires three
+arguments instead of one: `(parts, &public_data, message)`. The `r`
+field on `PartialSignature` is gone — combine derives `r` from
+`public_data.Gamma.x()`.
+
+Also covered under Step 6: `Presignature::set_derivation_path*` methods
+are gone. HD derivation must be set on `SigningBuilder` *before*
+presignature generation (`signing(...).set_derivation_path(path)` at
+`cggmp24/src/signing.rs:501`).
+
+**Practical impact:** low — small, mechanical, type-checked. The
+identifiable-abort properties (per-partial verification in `combine`) are
+a strict gain.
 
 ---
 
 ## TL;DR
 
-- **Keygen**: same 3 rounds. Schnorr-PoK challenge now binds `X` and the
-  commitment (strong Fiat-Shamir). `Rid` → `KappaBytes`. Threshold path
-  unchanged.
-- **Security level**: κ decoupled from RSA size. `SecurityLevel128` becomes
-  κ=256 with explicit `RSA_PRIME_BITLEN=1536`, `RSA_PUBKEY_BITLEN=3071`,
-  EPSILON=512, ELL_PRIME=1280. New `SecurityLevel192`.
-- **Aux / refresh**: two protocols collapse into one (`AuxInfoBuilder`);
-  `non_threshold.rs` deleted from `key_refresh/`. Four pregenerated primes
-  instead of two — one pair for Paillier `N`, one pair for Ring-Pedersen
-  `hat_N`. `MsgRound2` carries both `N` and `hat_N`; Πprm certifies the
-  Pedersen modulus, Πmod the Paillier one.
-- **Key share**: `PartyAux { N, s, t }` → `N: Vec<Integer>` +
-  `PedersenParams { hat_N, s, t }`. cggmp21-format shares readable only via
-  the `ExtractCoreShare` shim; aux must be regenerated.
-- **Signing**: same 4 rounds, El-Gamal-bound proofs throughout. Round 1a
-  adds `Y, A1, A2, B1, B2`; Round 1b sends two Πenc-elg proofs; Round 2 uses
-  Πelog + Πaff-g; Round 3 adds a `S_i = χ_i·Γ` commitment and the new check
-  `pk·δ = S`; Round 4 omits `r` from partials and verifies each partial
-  against published `tilde_Delta`/`tilde_S` commitments. `Presignature` is
-  split into a secret half and a `PresignaturePublicData` half.
-- **API**: `DataToSign` / `PrehashedDataToSign` / `AnyDataToSign` types
-  fence raw-signing forgery; HD derivation moves from `Presignature` to
-  `SigningBuilder` to prevent path-mismatch reuse.
-- **ZK lib**: `paillier-zk` vendored in-tree at 0.7.0-alpha.4 with two new
-  proofs (`paillier_encryption_in_range_with_el_gamal`,
-  `dlog_with_el_gamal_commitment`). Proofs ship as `NiProof<E>` instead of
-  `(Commitment, Proof)`.
-- **Packaging**: big-int backend defaults to `num-bigint` (Apache/MIT)
-  instead of `rug` (GPL); secp384r1 added; full `no_std` + wasm in CI.
+cggmp24 keeps the same round structure (3 keygen, 4 signing) and the same
+ECDSA output, but rebuilds the cryptographic inside and tightens the API
+to close two real-world attacks. The seven main themes:
+
+**1. Keygen** — same 3 rounds, same threshold VSS. The non-threshold
+Schnorr proof-of-knowledge of `x_i` now digests `(sid, prover, rid, X, sch_commit)`
+instead of `(sid, prover, rid)` — strong Fiat-Shamir, binds the challenge
+to the statement. Random-id type renamed `L::Rid` → `L::KappaBytes`.
+
+**2. Security level** — κ (ECDSA security) is decoupled from RSA size.
+`SecurityLevel128` becomes κ=256 with explicit `RSA_PRIME_BITLEN=1536`,
+`RSA_PUBKEY_BITLEN=3071`, `EPSILON=512`, `ELL_PRIME=1280`. New
+`SecurityLevel192` (κ=384). Exponent ranges are now tied to the RSA
+constants directly, not to κ multiples.
+
+**3. Aux / refresh** — two cggmp21 protocols
+(`KeyRefreshBuilder` + `AuxInfoGenerationBuilder`) collapse into one
+(`AuxInfoBuilder`); `cggmp21/src/key_refresh/non_threshold.rs` has no
+counterpart in cggmp24. Pregenerated primes go from `{p, q}` to
+`[p, q, hat_p, hat_q]` — one pair feeds the Paillier modulus `N = pq`,
+the other feeds a *separate* Ring-Pedersen modulus `hat_N = hat_p·hat_q`.
+`aux_only::MsgRound2` carries both `N` and `hat_N` per party. Πprm
+certifies the Pedersen modulus; Πmod certifies the Paillier modulus
+(now as a single `NiProof` instead of `(Commitment, Proof)`).
+
+**4. Key share schema** — `DirtyAuxInfo` changes from
+`{ p, q, parties: Vec<PartyAux{N,s,t}> }` to
+`{ p, q, N: Vec<Integer>, pedersen_params: Vec<PedersenParams{hat_N,s,t}> }`.
+Core key share (`IncompleteKeyShare`) is unchanged, so cggmp21 shares can
+be partially recovered via the `cggmp21_compat::ExtractCoreShare`
+deserializer adapter, then recombined with freshly-generated aux.
+
+**5. Signing — same 4 rounds, El-Gamal-bound proofs throughout.**
+  - *Round 1a*: adds `Y, A1, A2, B1, B2` curve points (per-round El-Gamal
+    public key + commitments to `k_i` and `γ_i`).
+  - *Round 1b*: replaces a single Πenc with two Πenc-elg proofs — each
+    binds a Paillier ciphertext to its El-Gamal commitment.
+  - *Round 2*: drops `pi_log` and adds a `tilde_psi` (Πelog) that ties the
+    `B_i,*` commitment to `Γ_i`; Πaff-g `psi_j`/`hat_psi_j` retained.
+  - *Round 3*: adds `S_i = χ_i · Γ` and a new consistency check
+    `pk · δ = S` alongside the existing `G · δ = Δ`; `pi_log` replaced
+    by Πelog.
+  - *Round 4*: `PartialSignature` drops the `r` field (combine derives
+    `r` from the shared `Γ`) and each partial is individually verifiable
+    via `σ_i · Γ ?= m · tilde_Delta_i + r · tilde_S_i`.
+  - *Presignature*: split into a secret `Presignature { Gamma, tilde_k, tilde_chi }`
+    (with `tilde_k = k/δ`, `tilde_chi = χ/δ`) and a public
+    `PresignaturePublicData` containing per-party `(tilde_Delta, tilde_S)`
+    commitments. Generation now returns the tuple.
+
+**6. API hardening** — `DataToSign` / `PrehashedDataToSign` /
+`AnyDataToSign` triplet type-fences the raw-signing forgery against
+presignatures (a `Presignature::issue_partial_signature` call won't
+accept anything that wasn't constructed from a real message or digest
+handle; the bypass is gated behind the `insecure-assume-preimage-known`
+feature). HD derivation moves off `Presignature` (cggmp21:
+`Presignature::set_derivation_path*`) onto `SigningBuilder`
+(cggmp24: applied *before* presignature generation), closing the
+derivation-path reuse attack.
+
+**7. ZK library** — `paillier-zk` vendored in-tree at 0.7.0-alpha.4
+(was external 0.4.3). Two new proofs power signing:
+`paillier_encryption_in_range_with_el_gamal` (Πenc-elg) and
+`dlog_with_el_gamal_commitment` (Πelog). Πlog is gone from cggmp24's
+paillier-zk; Πprm still lives in `cggmp{21,24}/src/zk/`. All proofs now
+ship as `NiProof<E>` (non-interactive via Fiat-Shamir) instead of
+`(Commitment, Proof)` pairs.
+
+**8. Packaging** — big-int backend defaults to `num-bigint` (MIT/Apache)
+instead of `rug` (LGPL-3.0+); secp384r1 added to supported curves; full
+`no_std` + wasm coverage in CI; `cggmp24::backend` and
+`cggmp24::fast_paillier` re-exported so downstream code doesn't need to
+take direct deps.
