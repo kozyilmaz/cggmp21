@@ -788,102 +788,147 @@ take direct deps.
 
 ## 10. What version to use
 
-### 10.1 Signals from the repository itself
+### Quick answer
 
-Two facts from the repo frame the recommendation:
+Two repo signals pull in opposite directions: the Kudelski audit at
+`docs/audit_report.pdf` covers cggmp21 only, but `SECURITY.md` says only
+the latest version (cggmp24) is supported.
 
-- **Kudelski audit covers cggmp21, not cggmp24.** `README.md` links
-  `docs/audit_report.pdf` on the `m` branch. There is no published audit
-  of cggmp24.
-- **Maintainer support follows cggmp24.** `SECURITY.md` states "Only the
-  latest version of the library is supported." For the LFDT-Lockness /
-  dfns maintainers, "latest" is cggmp24. Fixes for newly-disclosed
-  cggmp21 issues are not guaranteed.
+- **New build, shipping soon** → cggmp24.
+- **New build, shipping months out** → wait for cggmp24 stable.
+- **Existing cggmp21 ≥ v0.6.3 in production** → stay; migrate at the next
+  scheduled aux-regen.
+- **Compliance demands a current third-party audit** → cggmp21 v0.6.3.
 
-These pull in opposite directions: audit favours cggmp21, vendor support
-favours cggmp24.
+Details and the full situation table below.
 
-### 10.2 How seriously to take "alpha"
+### Why cggmp24 is the technically stronger pick
 
-cggmp24 is at `0.7.0-alpha.4`. This is not cosmetic. `CGGMP21_MIGRATION.md`
-walks through *four* alpha releases (alpha.1 → alpha.2 → alpha.3 →
-alpha.4), each with breaking changes:
+The two attacks documented in `CGGMP21_MIGRATION.md` (raw-signing forgery
+against presignatures; HD-derivation reuse) are patched in cggmp21 v0.6.3
+*at the API level*. cggmp24 closes them at the *type* level:
 
-- alpha.1: aux schema, namespace rename
-- alpha.2: presignature/signing API (DataToSign split, HD removal)
-- alpha.3: big-integer backend swap
-- alpha.4: `generic-ec` 0.5 / `key-share` 0.7 cascade
+- `DataToSign` vs `PrehashedDataToSign` makes the dangerous call refuse
+  to compile against `Presignature::issue_partial_signature`.
+- HD derivation is applied to `SigningBuilder` *before* presignature
+  generation; signers derive consistently by construction.
+- Per-partial verification in `combine`, plus the `pk·δ = S` check,
+  catches a cheating signer *before* an invalid signature ships.
 
-Expect at least one more breaking change before `0.7.0` stable; possibly
-more. If your CI can't tolerate that, wait.
+The structural changes — separate per-party Paillier and Pedersen moduli,
+El-Gamal-bound proofs (Πenc-elg, Πelog), strong-Fiat-Shamir Schnorr
+challenge — independently shrink the adversary's surface (see §1–§7).
 
-Meanwhile, the `m` (cggmp21) branch is in maintenance mode. `git log
-origin/m` shows the recent work is small fixes (sampling range, missing
-check, docs, sqrt wrapper) — no protocol development. So picking cggmp21
-means tracking a slowly-bitrotting branch that the maintainers have moved
-on from.
+### The cggmp24 caveats are real
 
-### 10.3 The security case for cggmp24
+**Alpha versioning is not cosmetic.** `CGGMP21_MIGRATION.md` walks through
+four alpha releases, each with named breaking changes:
 
-Every protocol-level change in §1–§7 closes attack surface. The two
-attacks called out in `CGGMP21_MIGRATION.md` (raw-signing forgery against
-presignatures; HD-derivation reuse) are patched in cggmp21 v0.6.3 *at
-the API level*. cggmp24 closes them at the *type system* level:
+| Release | What broke |
+|---|---|
+| alpha.1 | aux schema, crate rename |
+| alpha.2 | presignature/signing API (DataToSign split, HD removal) |
+| alpha.3 | big-integer backend (`rug` → `num-bigint`) |
+| alpha.4 | `generic-ec` 0.5 / `key-share` 0.7 cascade |
 
-- `DataToSign` vs `PrehashedDataToSign` makes the dangerous call literally
-  refuse to compile against `Presignature::issue_partial_signature`.
-- HD derivation is set on `SigningBuilder` *before* presignature
-  generation — all signers derive consistently by construction; there is
-  no presignature object to misuse across paths.
-- Per-partial verification in `combine` plus the `pk·δ = S` check let you
-  catch a cheating signer *before* publishing an invalid signature.
+The doc does not promise alpha.4 is the last. If your CI can't absorb
+another breakage, wait for `0.7.0`.
 
-The structural changes — separate Paillier `N` and Pedersen `hat_N` per
-party, El-Gamal-bound proofs (Πenc-elg, Πelog), strong-Fiat-Shamir
-Schnorr challenge — each independently shrink the adversary's options.
+**No published audit yet.** Kudelski's report covers cggmp21. If your
+security review requires a third-party audit of the exact version you
+ship, cggmp24 is not yet eligible.
 
-### 10.4 When cggmp21 v0.6.3 is the right answer
+**cggmp21 is in maintenance mode.** `git log origin/m` shows the recent
+work is small fixes (sampling-range, missing check, docs, sqrt wrapper)
+— no protocol development. Security fixes do still land on `m` (e.g.
+PR #166 "security-fix"), but the active line is cggmp24.
+
+### When cggmp21 v0.6.3 still wins
 
 Three concrete cases:
 
-1. **Audit-locked compliance.** Your security review requires a
-   third-party audit covering the exact version you ship, and "alpha" or
-   "unaudited" is a hard blocker. cggmp24's audit doesn't exist yet.
-2. **Existing production deployment, no incident pressure.** You have
-   live signers holding cggmp21 aux blobs. v0.6.3 has the known attacks
-   patched; staying put is not unsafe, just architecturally weaker.
-   Schedule the migration deliberately rather than under deadline.
-3. **Your usage avoids the patched attacks by construction.** If you do
-   *live signing only* (no presigning) *and* don't use HD wallets, the
-   two attacks the type system in cggmp24 prevents simply don't apply to
-   your code. The remaining cggmp24 wins (stronger Fiat-Shamir, two-moduli
-   separation, the `pk·δ = S` check) are real but smaller.
+1. **Audit-locked compliance.** "Alpha" or "unaudited" is a hard blocker
+   for your review process.
+2. **Established production deployment, no incident pressure.** v0.6.3
+   has the known attacks patched. The aux-regen ceremony and code
+   rewrites belong in a planned window, not a fire drill.
+3. **Live signing only, no HD wallets.** The two type-fenced attacks
+   don't apply to your code at all. cggmp24's remaining wins (two-moduli
+   split, `pk·δ = S` check) are real but smaller — pick on operational
+   fit.
 
-### 10.5 When "wait" is the right answer
+### Special case: HD-heavy workloads sharpen the call
 
-Sometimes neither option fits. Defer the choice if:
+If HD derivation is on your hot path, the cggmp24 case strengthens beyond
+the general analysis. The relevant patterns:
 
-- You're starting fresh but won't ship for several months — re-evaluate
-  closer to your launch date; cggmp24 may have stabilized by then.
-- Your compliance regime requires both *audited* and *not architecturally
-  obsolete* — you're waiting on a cggmp24 audit publication.
-- The dep-cascade impact on your codebase is large (rug → num-bigint,
-  `generic-ec 0.4 → 0.5`, `key-share 0.6 → 0.7`) and you'd rather migrate
-  once, to a stable release, than ride the alpha train.
+| Pattern | Why HD dominates |
+|---|---|
+| **Institutional MPC custody** (dfns, Fireblocks, BitGo, Anchorage, Copper) | One master key set, thousands of derivation paths per customer/vault/sub-account. This library was built for this market. |
+| **Custodial exchange deposit addresses** | Fresh derived address per user or per deposit — millions of paths over a key's lifetime. |
+| **Wallets-as-a-service** (Privy, Magic, Web3Auth, Turnkey) | Per-user wallet derived from shared MPC key material; path = user identity. |
+| **Cross-chain MPC wallets** | One key set, different SLIP-44 paths per chain. |
+| **DeFi automation / signer farms** | Bots derive sibling addresses from one MPC-controlled parent for parallelism. |
+| **Per-transaction unique addresses** | UTXO chains where address reuse is a privacy antipattern — new path per tx. |
 
-What to watch:
-- cggmp24 reaches `0.7.0` (no `-alpha` suffix).
-- A published audit covering cggmp24.
-- New disclosures on either branch via `SECURITY.md`'s reporting channel.
+**Why HD changes the threat picture.** The HD-derivation-reuse attack
+(disclosed at dfns.co/article/cggmp21-vulnerabilities-patched-and-explained)
+lets an attacker recover `k_i`, and from there `x_i`, if the same
+presignature is applied to two different derivation paths. cggmp21's
+structure makes this possible: a `Presignature` lives outside any path,
+and `set_derivation_path` is a post-hoc method. v0.6.3 patches the docs
+and the dangerous code paths, but nothing in the type system prevents an
+operator, retry loop, or compromised orchestrator from reusing a presig
+across paths. cggmp24 removes `set_derivation_path` from `Presignature`
+entirely; the path is bound at session start and the protocol carries it
+through every round. The attack class becomes structurally impossible.
 
-### 10.6 Bottom line
+**Why HD raises the cost too.** Each cggmp24 presignature is usable for
+exactly one path. The intended-but-broken cggmp21 pattern of "presig
+pool, attach path at sign time" doesn't translate. HD-heavy workloads
+shift to either:
+
+- **Path-keyed presig pools** generated on demand by a scheduler that
+  knows the upcoming paths.
+- **Just-in-time presigning** — generate the presig only when a signing
+  request arrives. Adds one full 4-round MPC of latency per sign; usually
+  acceptable in custody contexts where signing latency is already in
+  seconds.
+
+The cggmp24 cost is paid in MPC-ceremony volume that scales linearly with
+paths-touched. Both branches face this if used safely; cggmp24 just makes
+the unsafe shortcut unavailable.
+
+**Sharpened recommendation.** The HD-reuse attack is the one most directly
+targeting these workloads. An API-level patch protects you only if every
+caller obeys discipline; a type-level fix protects you against operator
+error, retried jobs, and compromised orchestration. In a custody context
+that distinction matters — and it's easier to defend "we use the version
+where the vulnerability is structurally impossible" to a compliance
+reviewer than "we use the version where the dangerous API still exists
+but is documented as unsafe."
+
+The one HD exception that pulls back toward cggmp21 v0.6.3: very
+low-volume HD use (dozens of signs per day across a small set of paths)
+with a single trusted orchestrator and code review on every caller. Here
+v0.6.3's patch is genuinely sufficient and the cggmp24 ceremony-volume
+cost may not pay for itself before the audit lands.
+
+### Decision table
 
 | Situation | Choice |
 |---|---|
-| New deployment, shipping soon | **cggmp24** (accept the alpha caveat) |
-| New deployment, shipping in 3+ months | **wait**; revisit closer to launch |
-| Existing cggmp21 ≤ v0.6.2 in production | upgrade to **cggmp21 v0.6.3** now (security fixes); plan **cggmp24** migration |
-| Existing cggmp21 v0.6.3, no incidents | stay on **cggmp21**; migrate at next scheduled aux-regen window |
-| Hard compliance requirement for audited code | **cggmp21 v0.6.3** until a cggmp24 audit publishes |
-| Live signing only, no presigning, no HD | either works; **cggmp24** still preferred for the smaller wins |
-| Closed-source binary distribution sensitive to LGPL | **cggmp24** (default `num-bigint` backend avoids the `rug`/GMP LGPL transitive) |
+| New deployment, shipping soon | **cggmp24** |
+| New deployment, shipping 3+ months out | **wait**; revisit closer to launch |
+| Existing cggmp21 ≤ v0.6.2 in production | upgrade to **cggmp21 v0.6.3** now; plan **cggmp24** migration |
+| Existing cggmp21 v0.6.3, no incidents | stay; migrate at next aux-regen window |
+| Compliance requires audited code | **cggmp21 v0.6.3** until a cggmp24 audit publishes |
+| **HD-heavy** (institutional custody, WaaS, exchange addresses, cross-chain) | **cggmp24** — structural fix for the HD-reuse attack class outweighs the alpha caveat |
+| Low-volume HD with single trusted orchestrator | **cggmp21 v0.6.3** acceptable; cggmp24 preferred if ceremony volume is affordable |
+| Live signing only, no presigning, no HD | either; **cggmp24** preferred on structural merit |
+| Closed-source binary distribution sensitive to LGPL | **cggmp24** (default `num-bigint` avoids the `rug`/GMP LGPL transitive) |
+
+If "wait" is your row, the signals to re-evaluate on are:
+- cggmp24 reaches `0.7.0` (no `-alpha` suffix) — track GitHub releases.
+- An audit report covering cggmp24 lands in `docs/`.
+- A new disclosure on either branch via the `SECURITY.md` channel.
